@@ -146,6 +146,33 @@ in
         type = types.str;
         description = "Trusted private shell environment source for CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID, loaded at runtime through systemd credentials";
       };
+      activityApi = mkOption {
+        type = types.nullOr (
+          types.submodule {
+            options = {
+              hostname = mkOption {
+                type = types.str;
+                description = "Canonical HTTPS hostname for the dedicated read-only activity capability API";
+              };
+              address = mkOption {
+                type = types.str;
+                description = "WAN IPv4 bind address for the dedicated read-only activity API";
+              };
+              port = mkOption {
+                type = types.port;
+                default = 443;
+                description = "HTTPS port for the dedicated read-only activity API";
+              };
+              allowedSources = mkOption {
+                type = types.nonEmptyListOf types.str;
+                description = "IPv4 CIDR prefixes allowed to reach the dedicated read-only activity API";
+              };
+            };
+          }
+        );
+        default = null;
+        description = "Optional dedicated read-only HTTPS listener serving only /api/activity capability reads";
+      };
     };
 
     upstreams = mkOption {

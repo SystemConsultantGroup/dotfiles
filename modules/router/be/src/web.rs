@@ -78,9 +78,9 @@ fn error(status: StatusCode, message: &'static str) -> Response {
         .into_response()
 }
 
-async fn guard(State(state): State<WebState>, request: Request, next: Next) -> Response {
+fn request_host(request: &Request) -> &str {
     // HTTP/2 carries the hostname in :authority rather than a Host header.
-    let host = request
+    request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -90,7 +90,11 @@ async fn guard(State(state): State<WebState>, request: Request, next: Next) -> R
                 .authority()
                 .map(|authority| authority.as_str())
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+async fn guard(State(state): State<WebState>, request: Request, next: Next) -> Response {
+    let host = request_host(&request);
     if host != state.config.hostname && host != format!("{}:443", state.config.hostname) {
         return error(
             StatusCode::MISDIRECTED_REQUEST,
@@ -166,6 +170,75 @@ async fn guard(State(state): State<WebState>, request: Request, next: Next) -> R
             .insert(name, HeaderValue::from_static(value));
     }
     response
+}
+
+async fn activity_guard(State(state): State<WebState>, request: Request, next: Next) -> Response {
+    let Some(api) = state.config.activity_api.as_ref() else {
+        return error(StatusCode::NOT_FOUND, "Activity API is disabled");
+    };
+    let host = request_host(&request);
+    let expected_with_port = format!("{}:{}", api.hostname, api.port);
+    let host_ok = if api.port == 443 {
+        host == api.hostname || host == expected_with_port
+    } else {
+        host == expected_with_port
+    };
+    if !host_ok {
+        return error(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Unexpected activity API hostname",
+        );
+    }
+    let ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if !matches!(ip, Some(IpAddr::V4(ip)) if api.allows(ip)) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "This source address cannot access the activity API",
+        );
+    }
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
+    }
+    let mut response = next.run(request).await;
+    for (name, value) in [
+        ("strict-transport-security", "max-age=31536000"),
+        ("x-content-type-options", "nosniff"),
+        ("cache-control", "no-store"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+fn activity_router(state: WebState) -> Router {
+    let api = Router::new()
+        .route("/activity/{id}", get(activity_current))
+        .route("/activity/{id}/{view}", get(activity_read))
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json::<Value>(json!({"error": "Unknown API endpoint"})),
+            )
+        });
+    Router::new()
+        .nest("/api", api)
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json::<Value>(json!({"error": "Unknown API endpoint"})),
+            )
+        })
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            activity_guard,
+        ))
+        .with_state(state)
 }
 
 async fn controller_reply(state: &WebState, ip: Ipv4Addr, operation: Operation) -> Result<Reply> {
@@ -458,10 +531,8 @@ pub async fn run(
         .fallback_service(ServeDir::new(assets))
         .layer(DefaultBodyLimit::max(4096))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
-        .with_state(state);
-    let worker = tokio::spawn(delivery_worker(WebState {
-        config: Arc::new(config),
-    }));
+        .with_state(state.clone());
+    let worker = tokio::spawn(delivery_worker(state.clone()));
     let handle = axum_server::Handle::new();
     let shutdown = handle.clone();
     tokio::spawn(async move {
@@ -472,11 +543,25 @@ pub async fn run(
         shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
     });
     tracing::info!(%address, "be HTTPS ready");
-    axum_server::bind_rustls(address, tls)
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await?;
-    worker.abort();
+    let portal = axum_server::bind_rustls(address, tls.clone())
+        .handle(handle.clone())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>());
+    if let Some(api_cfg) = &config.activity_api {
+        let api_address = SocketAddr::from((api_cfg.address, api_cfg.port));
+        let api_app = activity_router(state);
+        tracing::info!(address = %api_address, hostname = %api_cfg.hostname, "activity API HTTPS ready");
+        let activity_server = axum_server::bind_rustls(api_address, tls)
+            .handle(handle.clone())
+            .serve(api_app.into_make_service_with_connect_info::<SocketAddr>());
+        let result = tokio::try_join!(portal, activity_server);
+        handle.graceful_shutdown(Some(Duration::from_secs(5)));
+        worker.abort();
+        result?;
+    } else {
+        let result = portal.await;
+        worker.abort();
+        result?;
+    }
     Ok(())
 }
 
@@ -557,6 +642,141 @@ mod tests {
                 assert!(response.headers().contains_key(header::VARY));
             }
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn activity_api_enforces_host_source_method_and_routes() {
+        let config: Config = serde_json::from_value(json!({
+            "hostname": "router.scg.sh",
+            "address": "10.0.0.1",
+            "domain": "home.arpa",
+            "state_dir": "/unused",
+            "socket": "/nonexistent-router-test.sock",
+            "lease_file": "/unused",
+            "ip": "/does-not-exist",
+            "nft": "/does-not-exist",
+            "activity": {"idle_seconds": 300, "retention_days": 30},
+            "reserved_names": [],
+            "internal_networks": [],
+            "upstreams": {},
+            "ingresses": {},
+            "activity_api": {
+                "hostname": "activity.router.scg.sh",
+                "address": "127.0.0.1",
+                "port": 443,
+                "allowed_sources": ["127.0.0.1/32"]
+            }
+        }))
+        .unwrap();
+        let state = WebState {
+            config: Arc::new(config),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                activity_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([])
+            .build()
+            .unwrap();
+
+        // Wrong Host rejected with 421.
+        let wrong_host = client
+            .get(format!("http://{addr}/api/activity/abc"))
+            .header(header::HOST, "router.scg.sh")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_host.status(), StatusCode::MISDIRECTED_REQUEST);
+
+        // Non-GET/HEAD method rejected with 405.
+        let wrong_method = client
+            .post(format!("http://{addr}/api/activity/abc"))
+            .header(header::HOST, "activity.router.scg.sh")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Management routes are not mounted on the activity API listener.
+        let mgmt = client
+            .get(format!("http://{addr}/api/me"))
+            .header(header::HOST, "activity.router.scg.sh")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mgmt.status(), StatusCode::NOT_FOUND);
+
+        // Valid Host and source reaches activity handler (503 here since test has no controller socket).
+        let ok_route = client
+            .get(format!("http://{addr}/api/activity/abc"))
+            .header(header::HOST, "activity.router.scg.sh")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_route.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ok_route.headers()["cache-control"], "no-store");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn activity_api_rejects_disallowed_source_ip() {
+        let config: Config = serde_json::from_value(json!({
+            "hostname": "router.scg.sh",
+            "address": "10.0.0.1",
+            "domain": "home.arpa",
+            "state_dir": "/unused",
+            "socket": "/nonexistent-router-test.sock",
+            "lease_file": "/unused",
+            "ip": "/does-not-exist",
+            "nft": "/does-not-exist",
+            "activity": {"idle_seconds": 300, "retention_days": 30},
+            "reserved_names": [],
+            "internal_networks": [],
+            "upstreams": {},
+            "ingresses": {},
+            "activity_api": {
+                "hostname": "activity.router.scg.sh",
+                "address": "127.0.0.1",
+                "port": 443,
+                "allowed_sources": ["192.0.2.10/32"]
+            }
+        }))
+        .unwrap();
+        let state = WebState {
+            config: Arc::new(config),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                activity_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only([])
+            .build()
+            .unwrap();
+        let blocked = client
+            .get(format!("http://{addr}/api/activity/abc"))
+            .header(header::HOST, "activity.router.scg.sh")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
         server.abort();
     }
 

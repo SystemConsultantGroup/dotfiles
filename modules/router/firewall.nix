@@ -2,6 +2,8 @@
 let
   inherit (config.dotfiles.router)
     lan
+    wan
+    be
     warp
     officeDetection
     ingresses
@@ -33,6 +35,13 @@ in
           ip daddr ${lan.address} udp dport 53 iifname "${ingress.interface}" ip saddr ${ingress.network} accept
         '') (lib.attrValues ingresses)}
         ip daddr ${lan.address} tcp dport 443 drop
+
+        ${lib.optionalString (be.activityApi != null) ''
+          ${lib.concatMapStrings (source: ''
+            ip daddr ${be.activityApi.address} tcp dport ${toString be.activityApi.port} iifname "${wan.interface}" ip saddr ${source} accept
+          '') be.activityApi.allowedSources}
+          ip daddr ${be.activityApi.address} tcp dport ${toString be.activityApi.port} drop
+        ''}
 
         # Preserve IPv6 bridge neighbor discovery for Waywarp internals, then
         # drop other unsolicited traffic on the selective/exit links.

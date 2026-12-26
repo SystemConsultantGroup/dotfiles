@@ -56,6 +56,15 @@ environmentFile = "/var/lib/secrets/waywarp-mudfish.env"
 hostname = "router.scg.sh"
 environmentFile = "/home/scg/dotfiles/.envrc.local"
 
+[be.activityApi]
+hostname = "activity.router.scg.sh"
+address = "115.145.150.182"
+port = 443
+allowedSources = [
+  "115.145.134.232/32",
+  "115.145.172.17/32",
+]
+
 [routingDefaults]
 office = "skku"
 mesh = "skku"

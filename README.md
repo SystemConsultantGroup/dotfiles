@@ -75,7 +75,7 @@ IPv6 link-local and Mesh error-return plumbing remain for Waywarp internals, not
 
 The self-service portal is available at [router.scg.sh](https://router.scg.sh) from the office or Mesh network.
 
-MAC-bound office devices can register activity webhooks. Receiving backends use LAN/Mesh connectivity and a subscription token to read activity. See the [activity API](modules/router/be/API.md) for registration, verification, notifications, and read endpoints.
+MAC-bound office devices can register activity webhooks. Receiving backends read activity with a subscription token over LAN/Mesh or through the optional allowlisted read-only `be.activityApi` WAN listener (`activity.router.scg.sh`). See the [activity API](modules/router/be/API.md) for registration, verification, notifications, and read endpoints.
 
 ## Deployment
 

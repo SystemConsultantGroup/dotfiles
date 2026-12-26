@@ -1,7 +1,10 @@
 # Activity webhooks
 
-The portal is reachable only through the existing LAN/Mesh networks. This API
-adds no public listener, DNS record, tunnel, or firewall exception.
+The self-service portal (`/api/me/*`) is reachable only through the existing
+LAN/Mesh networks. When `dotfiles.router.be.activityApi` is configured, a
+separate read-only HTTPS listener serves only `/api/activity/*` capability reads
+for explicitly allowlisted WAN source CIDRs and its dedicated hostname, without
+exposing `/api/me/*`, static portal assets, or CORS.
 
 All timestamps below are integer Unix milliseconds, compatible with `Date.now()`.
 Storage currently has second precision. Duration units are explicit in field
@@ -105,8 +108,9 @@ status.
 
 ## Capability reads
 
-The following routes are available to LAN/Mesh callers possessing an active
-subscription token. No additional headers, cookies, or signatures authorize the
+The following routes are available to LAN/Mesh callers (and, when configured,
+allowlisted callers on the dedicated `be.activityApi` listener) possessing an
+active subscription token. No additional headers, cookies, or signatures authorize the
 read. Tokens grant access only to their device's activity, never its identity or
 network settings. Keep tokens out of logs, analytics, and error reports. The
 server does not log request URLs or callback failures containing credentials.

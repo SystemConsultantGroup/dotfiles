@@ -12,34 +12,42 @@ let
   socket = "/run/router-be/controller.sock";
   cert = "/var/lib/acme/${cfg.be.hostname}";
   settings = pkgs.writeText "router-be.json" (
-    builtins.toJSON {
-      inherit (cfg.be) hostname;
-      address = cfg.lan.address;
-      domain = cfg.lan.domain;
-      state_dir = state;
-      inherit socket;
-      lease_file = "/var/lib/dnsmasq/dnsmasq.leases";
-      ip = lib.getExe' pkgs.iproute2 "ip";
-      nft = lib.getExe pkgs.nftables;
-      activity = {
-        idle_seconds = cfg.be.activity.idleSeconds;
-        retention_days = cfg.be.activity.retentionDays;
-      };
-      reserved_names = [
-        "localhost"
-        "router"
-        "gateway"
-        "dns"
-        "wpad"
-        "isatap"
-      ];
-      internal_networks = [
-        cfg.lan.cidr
-        cfg.meshCidr
-        cfg.officeDetection.cidr
-      ];
-      inherit (cfg) ingresses upstreams;
-    }
+    builtins.toJSON (
+      {
+        inherit (cfg.be) hostname;
+        address = cfg.lan.address;
+        domain = cfg.lan.domain;
+        state_dir = state;
+        inherit socket;
+        lease_file = "/var/lib/dnsmasq/dnsmasq.leases";
+        ip = lib.getExe' pkgs.iproute2 "ip";
+        nft = lib.getExe pkgs.nftables;
+        activity = {
+          idle_seconds = cfg.be.activity.idleSeconds;
+          retention_days = cfg.be.activity.retentionDays;
+        };
+        reserved_names = [
+          "localhost"
+          "router"
+          "gateway"
+          "dns"
+          "wpad"
+          "isatap"
+        ];
+        internal_networks = [
+          cfg.lan.cidr
+          cfg.meshCidr
+          cfg.officeDetection.cidr
+        ];
+        inherit (cfg) ingresses upstreams;
+      }
+      // lib.optionalAttrs (cfg.be.activityApi != null) {
+        activity_api = {
+          inherit (cfg.be.activityApi) hostname address port;
+          allowed_sources = cfg.be.activityApi.allowedSources;
+        };
+      }
+    )
   );
   hardening = {
     NoNewPrivileges = true;
@@ -153,9 +161,25 @@ in
     "d ${state}/leases 0755 root root -"
   ];
 
+  assertions = lib.optionals (cfg.be.activityApi != null) [
+    {
+      assertion = lib.elem cfg.be.activityApi.address cfg.wan.addresses;
+      message = "dotfiles.router.be.activityApi.address must be one of dotfiles.router.wan.addresses";
+    }
+    {
+      assertion = cfg.be.activityApi.hostname != cfg.be.hostname;
+      message = "dotfiles.router.be.activityApi.hostname must differ from dotfiles.router.be.hostname";
+    }
+    {
+      assertion = cfg.be.activityApi.address != cfg.lan.address;
+      message = "dotfiles.router.be.activityApi.address must differ from dotfiles.router.lan.address";
+    }
+  ];
+
   security.acme = {
     acceptTerms = true;
     certs.${cfg.be.hostname} = {
+      extraDomainNames = lib.optional (cfg.be.activityApi != null) cfg.be.activityApi.hostname;
       dnsProvider = "cloudflare";
       # Local DNS serves this hostname privately; propagation checks must use
       # the public DNS view rather than its locally authoritative subtree.
@@ -207,13 +231,14 @@ in
       description = "Router be HTTPS API and fe assets";
       wantedBy = [ "multi-user.target" ];
       after = [
-        "network.target"
+        "network-online.target"
         "router-be-controller.service"
         "acme-${cfg.be.hostname}.service"
       ];
       # Keep HTTPS available across controller restarts; each API request
       # reconnects to the socket and reports a temporary 503 while it is down.
       wants = [
+        "network-online.target"
         "router-be-controller.service"
         "acme-${cfg.be.hostname}.service"
       ];

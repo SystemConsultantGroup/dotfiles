@@ -27,6 +27,27 @@ pub struct Config {
     pub internal_networks: Vec<String>,
     pub ingresses: BTreeMap<String, Ingress>,
     pub upstreams: BTreeMap<String, Upstream>,
+    #[serde(default)]
+    pub activity_api: Option<ActivityApi>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityApi {
+    pub hostname: String,
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub allowed_sources: Vec<String>,
+}
+
+impl ActivityApi {
+    pub fn allows(&self, ip: Ipv4Addr) -> bool {
+        self.allowed_sources.iter().any(|network| {
+            network
+                .parse::<Ipv4Net>()
+                .is_ok_and(|net| net.contains(&ip))
+        })
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -137,6 +158,26 @@ impl Config {
         }
         for network in &config.internal_networks {
             network.parse::<Ipv4Net>()?;
+        }
+        if let Some(api) = &config.activity_api {
+            ensure!(
+                valid_domain(&api.hostname) && api.hostname != config.hostname,
+                "invalid activity API hostname"
+            );
+            ensure!(api.port != 0, "invalid activity API port");
+            ensure!(
+                api.address != config.address,
+                "activity API address must differ from portal address"
+            );
+            ensure!(
+                !api.allowed_sources.is_empty(),
+                "activity API requires at least one allowed source"
+            );
+            for network in &api.allowed_sources {
+                network
+                    .parse::<Ipv4Net>()
+                    .context("invalid activity API allowed source")?;
+            }
         }
         Ok(config)
     }
